@@ -5,7 +5,7 @@ A zero-dependency **Model Context Protocol (MCP)** server for the **Octopus Ener
 ## Features
 
 - **Zero external dependencies** — runs directly on macOS/Linux/Windows with Python 3.9+ (`python3`).
-- **Full MCP stdio JSON-RPC 2.0 support** — tools, resources, prompts, capability negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`), and strict stderr-only logging.
+- **Full MCP stdio & Streamable HTTP JSON-RPC 2.0 support** — tools, resources, prompts, capability negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`), Bearer-token inbound authentication for HTTP mode, and strict stderr-only logging.
 - **Public API coverage (no API key needed):**
   - `list_products` — Browse and filter Octopus Energy products (Agile, Tracker, Go, Flexible, Fixed, Export, etc.).
   - `get_product` — Retrieve full product metadata and regional tariff codes, with an optional `gsp_region` filter to keep payloads compact.
@@ -99,6 +99,21 @@ docker pull ghcr.io/cjelliman/mcp-octopus:latest
 docker build -t ghcr.io/cjelliman/mcp-octopus:latest .
 ```
 
+### Run over Streamable HTTP (Docker Compose / VPS)
+
+[docker-compose.yml](docker-compose.yml) runs the server using **MCP Streamable HTTP** on port `8000` (`/mcp`, with a `/health` check) and requires an inbound Bearer token (`MCP_AUTH_TOKEN`):
+
+```bash
+export MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+docker compose up -d
+```
+
+Clients connect to `http://<your-host>:8000/mcp` (or behind HTTPS reverse proxy at `https://<your-domain>/mcp`) with header:
+
+```text
+Authorization: Bearer <MCP_AUTH_TOKEN>
+```
+
 ### Run with an MCP Client (via Docker stdio)
 
 Note: `-i` (interactive stdin) is required for MCP stdio transport, and do **not** pass `-t` (TTY), which can corrupt JSON-RPC framing.
@@ -158,6 +173,13 @@ docker run -i --rm \
 | `OCTOPUS_API_BASE_URL` | No | `https://api.octopus.energy/v1` | Override the REST API base URL (e.g., for regional Kraken deployments). |
 | `OCTOPUS_GRAPHQL_URL` | No | `https://api.octopus.energy/v1/graphql/` | Override the Kraken GraphQL API URL. |
 | `OCTOPUS_API_TIMEOUT` | No | `20` | HTTP request timeout in seconds. |
+| `MCP_TRANSPORT` | No | `stdio` | Transport mode: `stdio` or `streamable-http` (alias `http`). |
+| `MCP_HOST` | No | `127.0.0.1` | Bind host for `streamable-http` (set to `0.0.0.0` in Docker). |
+| `MCP_PORT` | No | `8000` | Bind port for `streamable-http`. |
+| `MCP_PATH` | No | `/mcp` | Endpoint path for `streamable-http`. |
+| `MCP_AUTH_TOKEN` | Yes (HTTP) | *(unset)* | Inbound Bearer token (`Authorization: Bearer <token>` or `X-API-Key`) required in `streamable-http` mode. |
+| `MCP_ALLOW_UNAUTHENTICATED` | No | `false` | Set `true` to explicitly disable `MCP_AUTH_TOKEN` requirement in `streamable-http` mode. |
+| `MCP_CORS_ORIGINS` | No | *(unset)* | Optional comma-separated allowed CORS origins (or `*`) for `streamable-http`. |
 
 ## CLI Options
 

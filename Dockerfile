@@ -21,4 +21,6 @@ RUN chown -R mcpuser:mcpuser /app
 
 USER mcpuser
 
+EXPOSE 8000
+
 ENTRYPOINT ["python", "-u", "-m", "octopus_energy_mcp"]

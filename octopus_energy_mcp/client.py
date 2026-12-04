@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -215,6 +216,7 @@ class OctopusEnergyClient:
         self._opener = opener  # Optional injectable opener for testing
         self._kraken_token: Optional[str] = None
         self._kraken_token_expires_at: float = 0.0
+        self._kraken_token_lock = threading.Lock()
 
     @property
     def has_api_key(self) -> bool:
@@ -610,37 +612,38 @@ class OctopusEnergyClient:
                 "Octopus Energy online dashboard under Developer settings)."
             )
 
-        now = time.monotonic()
-        if (
-            not force_refresh
-            and self._kraken_token
-            and now < self._kraken_token_expires_at
-        ):
+        with self._kraken_token_lock:
+            now = time.monotonic()
+            if (
+                not force_refresh
+                and self._kraken_token
+                and now < self._kraken_token_expires_at
+            ):
+                return self._kraken_token
+
+            resp = self._post_graphql_raw(
+                query=_OBTAIN_KRAKEN_TOKEN_MUTATION,
+                variables={"apiKey": self.api_key},
+                operation_name="ObtainKrakenToken",
+                token=None,
+            )
+            errors = resp.get("errors")
+            if errors:
+                raise OctopusAPIError(
+                    f"Failed to obtain Kraken JWT token: {self._format_graphql_errors(errors)}",
+                    url=self.graphql_url,
+                )
+            token_data = (resp.get("data") or {}).get("obtainKrakenToken") or {}
+            token = token_data.get("token")
+            if not token:
+                raise OctopusAPIError(
+                    "Kraken token mutation succeeded but returned no token.",
+                    url=self.graphql_url,
+                )
+
+            self._kraken_token = str(token)
+            self._kraken_token_expires_at = now + KRAKEN_TOKEN_TTL_SECONDS
             return self._kraken_token
-
-        resp = self._post_graphql_raw(
-            query=_OBTAIN_KRAKEN_TOKEN_MUTATION,
-            variables={"apiKey": self.api_key},
-            operation_name="ObtainKrakenToken",
-            token=None,
-        )
-        errors = resp.get("errors")
-        if errors:
-            raise OctopusAPIError(
-                f"Failed to obtain Kraken JWT token: {self._format_graphql_errors(errors)}",
-                url=self.graphql_url,
-            )
-        token_data = (resp.get("data") or {}).get("obtainKrakenToken") or {}
-        token = token_data.get("token")
-        if not token:
-            raise OctopusAPIError(
-                "Kraken token mutation succeeded but returned no token.",
-                url=self.graphql_url,
-            )
-
-        self._kraken_token = str(token)
-        self._kraken_token_expires_at = now + KRAKEN_TOKEN_TTL_SECONDS
-        return self._kraken_token
 
     def execute_graphql(
         self,

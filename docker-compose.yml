@@ -3,9 +3,28 @@ services:
     image: ghcr.io/cjelliman/mcp-octopus:latest
     container_name: mcp-octopus
     restart: unless-stopped
-    stdin_open: true
-    tty: false
+    ports:
+      - "${MCP_PORT:-8000}:8000"
     environment:
-      # Optional: set for authenticated account, meter, consumption, and Home Mini tools
+      - MCP_TRANSPORT=streamable-http
+      - MCP_HOST=0.0.0.0
+      - MCP_PORT=8000
+      - MCP_PATH=${MCP_PATH:-/mcp}
+      # Required for Streamable HTTP inbound authentication (Authorization: Bearer <token>)
+      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
+      - MCP_CORS_ORIGINS=${MCP_CORS_ORIGINS:-}
+      # Optional: set for authenticated Octopus account, meter, consumption, and Home Mini tools
       - OCTOPUS_API_KEY=${OCTOPUS_API_KEY:-}
       - OCTOPUS_ACCOUNT_NUMBER=${OCTOPUS_ACCOUNT_NUMBER:-}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s

@@ -1,11 +1,13 @@
 """Unit and end-to-end stdio tests for the Octopus Energy MCP server."""
 
 import base64
+import http.client
 import io
 import json
 import os
 import subprocess
 import sys
+import threading
 import unittest
 import urllib.error
 from typing import Any, Dict, List, Tuple
@@ -16,6 +18,7 @@ from octopus_energy_mcp.client import (
     OctopusEnergyClient,
 )
 from octopus_energy_mcp.constants import UK_GSP_REGIONS, normalize_gsp_region
+from octopus_energy_mcp.http_server import create_http_server
 from octopus_energy_mcp.server import (
     INVALID_PARAMS,
     INVALID_REQUEST,
@@ -767,6 +770,241 @@ class TestGraphQLSupport(unittest.TestCase):
         assert resp is not None
         self.assertTrue(resp["result"]["isError"])
         self.assertIn("OCTOPUS_API_KEY", resp["result"]["content"][0]["text"])
+
+
+class TestStreamableHTTPTransport(unittest.TestCase):
+    def _start_server(
+        self,
+        auth_token: str = "test-secret-token-123",
+        allow_unauthenticated: bool = False,
+        cors_origins: List[str] = None,
+    ) -> Tuple[Any, threading.Thread, int]:
+        client = OctopusEnergyClient(opener=_RecordingOpener({}))
+        mcp = MCPServer(client=client)
+        httpd = create_http_server(
+            mcp_server=mcp,
+            host="127.0.0.1",
+            port=0,
+            path="/mcp",
+            auth_token=auth_token,
+            allow_unauthenticated=allow_unauthenticated,
+            cors_origins=cors_origins,
+            sse_keepalive_seconds=0.1,
+        )
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        return httpd, thread, port
+
+    def test_refuses_start_without_auth_token_by_default(self) -> None:
+        mcp = MCPServer(client=OctopusEnergyClient(opener=_RecordingOpener({})))
+        with self.assertRaises(ValueError):
+            create_http_server(mcp_server=mcp, host="127.0.0.1", port=0, auth_token=None)
+
+    def test_auth_health_session_lifecycle_sse_and_delete(self) -> None:
+        token = "my-strong-mcp-token"
+        httpd, thread, port = self._start_server(
+            auth_token=token,
+            cors_origins=["https://client.example"],
+        )
+        try:
+            # 1. Unauthenticated health check succeeds
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/health")
+            health_resp = conn.getresponse()
+            health_body = json.loads(health_resp.read().decode("utf-8"))
+            self.assertEqual(health_resp.status, 200)
+            self.assertEqual(health_body["status"], "ok")
+            self.assertTrue(health_body["auth_enabled"])
+            conn.close()
+
+            # 2. Missing auth header rejected with 401
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            init_payload = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-06-18"},
+                }
+            )
+            conn.request(
+                "POST",
+                "/mcp",
+                body=init_payload,
+                headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+            )
+            unauth_resp = conn.getresponse()
+            unauth_resp.read()
+            self.assertEqual(unauth_resp.status, 401)
+            self.assertIn("Bearer", unauth_resp.getheader("WWW-Authenticate", ""))
+            conn.close()
+
+            # 3. Wrong Bearer token rejected with 401
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST",
+                "/mcp",
+                body=init_payload,
+                headers={
+                    "Authorization": "Bearer wrong-token",
+                    "Content-Type": "application/json",
+                },
+            )
+            bad_resp = conn.getresponse()
+            bad_resp.read()
+            self.assertEqual(bad_resp.status, 401)
+            conn.close()
+
+            # 4. Valid Bearer token initialize creates session and sets headers
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST",
+                "/mcp",
+                body=init_payload,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                    "Origin": "https://client.example",
+                },
+            )
+            init_resp = conn.getresponse()
+            init_body = json.loads(init_resp.read().decode("utf-8"))
+            self.assertEqual(init_resp.status, 200)
+            session_id = init_resp.getheader("Mcp-Session-Id")
+            self.assertTrue(session_id)
+            self.assertEqual(init_resp.getheader("MCP-Protocol-Version"), "2025-06-18")
+            self.assertEqual(init_resp.getheader("Access-Control-Allow-Origin"), "https://client.example")
+            self.assertEqual(init_body["result"]["protocolVersion"], "2025-06-18")
+            conn.close()
+
+            # 5. Notification returns 202 Accepted
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST",
+                "/mcp",
+                body=json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                    "Mcp-Session-Id": session_id,
+                },
+            )
+            notif_resp = conn.getresponse()
+            self.assertEqual(notif_resp.status, 202)
+            self.assertEqual(notif_resp.read(), b"")
+            conn.close()
+
+            # 6. POST with Accept: text/event-stream returns SSE-formatted JSON-RPC
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST",
+                "/mcp",
+                body=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+                headers={
+                    "X-API-Key": token,
+                    "Content-Type": "application/json",
+                    "Accept": "text/event-stream",
+                    "Mcp-Session-Id": session_id,
+                },
+            )
+            sse_post = conn.getresponse()
+            sse_raw = sse_post.read().decode("utf-8")
+            self.assertEqual(sse_post.status, 200)
+            self.assertIn("text/event-stream", sse_post.getheader("Content-Type", ""))
+            self.assertIn("event: message\n", sse_raw)
+            data_line = [ln for ln in sse_raw.splitlines() if ln.startswith("data: ")][0]
+            sse_msg = json.loads(data_line[len("data: "):])
+            self.assertEqual(sse_msg["id"], 2)
+            self.assertGreaterEqual(len(sse_msg["result"]["tools"]), 10)
+            conn.close()
+
+            # 7. GET /mcp opens SSE stream and closes when DELETE /mcp terminates the session
+            sse_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            sse_conn.request(
+                "GET",
+                "/mcp",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "text/event-stream",
+                    "Mcp-Session-Id": session_id,
+                },
+            )
+            sse_get = sse_conn.getresponse()
+            self.assertEqual(sse_get.status, 200)
+            first_line = sse_get.fp.readline().decode("utf-8")
+            self.assertEqual(first_line, ": connected\n")
+
+            del_conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            del_conn.request(
+                "DELETE",
+                "/mcp",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Mcp-Session-Id": session_id,
+                },
+            )
+            del_resp = del_conn.getresponse()
+            del_resp.read()
+            self.assertEqual(del_resp.status, 204)
+            del_conn.close()
+
+            # SSE stream should close cleanly after DELETE
+            sse_get.read()
+            sse_conn.close()
+
+            # 8. Terminated session returns 404 on subsequent POST
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request(
+                "POST",
+                "/mcp",
+                body=json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                    "Mcp-Session-Id": session_id,
+                },
+            )
+            expired_resp = conn.getresponse()
+            expired_resp.read()
+            self.assertEqual(expired_resp.status, 404)
+            conn.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+
+    def test_chunked_post_and_cors_options(self) -> None:
+        token = "chunk-token"
+        httpd, thread, port = self._start_server(auth_token=token, cors_origins=["*"])
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("OPTIONS", "/mcp", headers={"Origin": "https://any.example"})
+            opt = conn.getresponse()
+            opt.read()
+            self.assertEqual(opt.status, 204)
+            self.assertEqual(opt.getheader("Access-Control-Allow-Origin"), "*")
+            conn.close()
+
+            body = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
+            chunked_payload = f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n0\r\n\r\n"
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.putrequest("POST", "/mcp")
+            conn.putheader("Authorization", f"Bearer {token}")
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Transfer-Encoding", "chunked")
+            conn.endheaders()
+            conn.send(chunked_payload)
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(data, {"jsonrpc": "2.0", "id": 9, "result": {}})
+            conn.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
 
 
 if __name__ == "__main__":
