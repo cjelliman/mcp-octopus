@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "octopus-energy-mcp"
+version = "1.0.0"
+description = "Zero-dependency Model Context Protocol (MCP) server for Octopus Energy public REST APIs"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+octopus-energy-mcp = "octopus_energy_mcp.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["octopus_energy_mcp*"]
