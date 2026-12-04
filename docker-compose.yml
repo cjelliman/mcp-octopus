@@ -1,0 +1,13 @@
+services:
+  mcp-octopus:
+    image: ghcr.io/cjelliman/mcp-octopus:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mcp-octopus
+    stdin_open: true
+    tty: false
+    environment:
+      # Optional: set for authenticated account, meter, consumption, and Home Mini tools
+      - OCTOPUS_API_KEY=${OCTOPUS_API_KEY:-}
+      - OCTOPUS_ACCOUNT_NUMBER=${OCTOPUS_ACCOUNT_NUMBER:-}
